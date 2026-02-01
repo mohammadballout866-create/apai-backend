@@ -27,6 +27,15 @@ embeddings = OpenAIEmbeddings(model="text-embedding-3-small")
 llm = ChatOpenAI(model="gpt-4o-mini", temperature=0)
 
 splitter = RecursiveCharacterTextSplitter(chunk_size=1200, chunk_overlap=200)
+from fastapi.middleware.cors import CORSMiddleware
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_credentials=False,
+    allow_methods=["*"],   # includes OPTIONS
+    allow_headers=["*"],   # includes Content-Type
+)
 
 SUBJECT_FOLDERS = {
     "ap_precalc": "data/ap_precalc",
