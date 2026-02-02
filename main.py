@@ -1,5 +1,9 @@
 import os
+import re
+from typing import Optional, Tuple, Dict, Any
+
 from fastapi import FastAPI, HTTPException, Header
+from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 from pypdf import PdfReader
 
@@ -16,8 +20,8 @@ SUPABASE_URL = os.getenv("SUPABASE_URL")
 SUPABASE_SERVICE_ROLE_KEY = os.getenv("SUPABASE_SERVICE_ROLE_KEY")
 INGEST_SECRET = os.getenv("INGEST_SECRET", "change-me")
 
+# Don't crash locally if you're still setting up, but /ingest and /ask will fail.
 if not (OPENAI_API_KEY and SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY):
-    # Don't crash locally if you're still setting up, but /ingest and /ask will fail.
     pass
 
 def sb() -> Client:
@@ -27,8 +31,8 @@ embeddings = OpenAIEmbeddings(model="text-embedding-3-small")
 llm = ChatOpenAI(model="gpt-4o-mini", temperature=0)
 
 splitter = RecursiveCharacterTextSplitter(chunk_size=1200, chunk_overlap=200)
-from fastapi.middleware.cors import CORSMiddleware
 
+# CORS: keep permissive for now; tighten to your Cloudflare Pages domain later.
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -45,6 +49,9 @@ SUBJECT_FOLDERS = {
 class AskBody(BaseModel):
     subject: str  # "ap_precalc" or "ap_physics"
     question: str
+    # Optional explicit targeting (recommended from frontend):
+    topic: Optional[str] = None  # e.g., "2.5"
+    unit: Optional[str] = None   # e.g., "2"
 
 class IngestBody(BaseModel):
     subject: str  # "ap_precalc" or "ap_physics"
@@ -61,6 +68,39 @@ def pdf_to_text_pages(pdf_path: str):
         pages.append((i + 1, text))
     return pages
 
+# --- Topic/Unit extraction for CEDs ---
+TOPIC_RE = re.compile(r"\bTOPIC\s+(\d+\.\d+)\b", re.IGNORECASE)
+UNIT_RE = re.compile(r"\bUNIT\s+(\d+)\b", re.IGNORECASE)
+
+def extract_unit_topic(text: str) -> Tuple[Optional[str], Optional[str]]:
+    """Extracts (unit, topic) from a page if headers like 'UNIT 2' / 'TOPIC 2.5' exist."""
+    unit = None
+    topic = None
+    if text:
+        m_topic = TOPIC_RE.search(text)
+        if m_topic:
+            topic = m_topic.group(1)
+
+        m_unit = UNIT_RE.search(text)
+        if m_unit:
+            unit = m_unit.group(1)
+
+    return unit, topic
+
+def parse_topic_from_question(question: str) -> Optional[str]:
+    """Finds a topic reference like '2.5' or 'Topic 2.5' in the user's question."""
+    if not question:
+        return None
+    m = re.search(r"\b(?:topic\s*)?(\d+\.\d+)\b", question, flags=re.IGNORECASE)
+    return m.group(1) if m else None
+
+def parse_unit_from_question(question: str) -> Optional[str]:
+    """Finds a unit reference like 'Unit 2' in the user's question."""
+    if not question:
+        return None
+    m = re.search(r"\bunit\s*(\d+)\b", question, flags=re.IGNORECASE)
+    return m.group(1) if m else None
+
 @app.post("/ingest")
 def ingest(body: IngestBody, x_ingest_secret: str = Header(default="")):
     if x_ingest_secret != INGEST_SECRET:
@@ -74,15 +114,36 @@ def ingest(body: IngestBody, x_ingest_secret: str = Header(default="")):
     if not os.path.isdir(folder):
         raise HTTPException(status_code=400, detail=f"Missing folder: {folder}")
 
-    # Collect all text
+    # Collect all text (with carried-forward unit/topic labels)
     docs = []
     for fname in os.listdir(folder):
         if not fname.lower().endswith(".pdf"):
             continue
         path = os.path.join(folder, fname)
+
+        last_unit = None
+        last_topic = None
+
         for page_no, text in pdf_to_text_pages(path):
-            if text.strip():
-                docs.append({"subject": subject, "source_file": fname, "page": page_no, "text": text})
+            if not (text or "").strip():
+                continue
+
+            unit, topic = extract_unit_topic(text)
+
+            # Carry forward the last seen unit/topic for pages within the same section
+            if unit:
+                last_unit = unit
+            if topic:
+                last_topic = topic
+
+            docs.append({
+                "subject": subject,
+                "source_file": fname,
+                "page": page_no,
+                "unit": last_unit,
+                "topic": last_topic,
+                "text": text
+            })
 
     if not docs:
         raise HTTPException(status_code=400, detail="No text extracted. Are PDFs scanned?")
@@ -96,16 +157,16 @@ def ingest(body: IngestBody, x_ingest_secret: str = Header(default="")):
                 "subject": d["subject"],
                 "source_file": d["source_file"],
                 "page": d["page"],
+                "unit": d.get("unit"),
+                "topic": d.get("topic"),
                 "chunk_index": idx,
                 "content": ch
             })
 
     # Embed + store in Supabase
-    # Expect a table like: documents(id, content, embedding, metadata jsonb)
-    # Your Supabase LangChain quickstart provides the schema / helper function.
     supa = sb()
 
-    # Optional: delete old subject rows to avoid duplicates
+    # Delete old subject rows to avoid duplicates
     supa.table("documents").delete().eq("metadata->>subject", subject).execute()
 
     # Insert in batches
@@ -124,6 +185,8 @@ def ingest(body: IngestBody, x_ingest_secret: str = Header(default="")):
                     "subject": b["subject"],
                     "source_file": b["source_file"],
                     "page": b["page"],
+                    "unit": b.get("unit"),
+                    "topic": b.get("topic"),
                     "chunk_index": b["chunk_index"],
                 }
             })
@@ -131,40 +194,49 @@ def ingest(body: IngestBody, x_ingest_secret: str = Header(default="")):
 
     return {"ingested_chunks": len(chunks), "subject": subject}
 
-def retrieve(subject: str, query: str, k: int = 6):
-    # Supabase quickstart typically provides a match function like match_documents(query_embedding, match_count, filter)
-    # We will call a function named match_documents (common pattern).
+def retrieve(subject: str, query: str, k: int = 8, topic: Optional[str] = None, unit: Optional[str] = None):
     qvec = embeddings.embed_query(query)
     supa = sb()
+
+    filt: Dict[str, Any] = {"subject": subject}
+    if unit:
+        filt["unit"] = unit
+    if topic:
+        filt["topic"] = topic
+
     resp = supa.rpc("match_documents", {
         "query_embedding": qvec,
         "match_count": k,
-        "filter": {"subject": subject}
+        "filter": filt
     }).execute()
 
-    data = resp.data or []
-    return data
+    return resp.data or []
 
 @app.post("/ask")
 def ask(body: AskBody):
     subject = body.subject
     question = body.question.strip()
+
     if subject not in SUBJECT_FOLDERS:
         raise HTTPException(status_code=400, detail="Unknown subject")
     if not question:
         raise HTTPException(status_code=400, detail="Empty question")
 
-    hits = retrieve(subject, question, k=6)
+    # Prefer explicit topic/unit from frontend; fall back to parsing from text.
+    forced_topic = body.topic or parse_topic_from_question(question)
+    forced_unit = body.unit or parse_unit_from_question(question)
+
+    hits = retrieve(subject, question, k=10, topic=forced_topic, unit=forced_unit)
     if not hits:
-        return {"answer": "Not found in the provided AP sources.", "sources": []}
+        return {"answer": "Not found in the provided AP sources.", "sources": [], "topic": forced_topic, "unit": forced_unit}
 
     context_blocks = []
     sources = []
     for i, h in enumerate(hits, start=1):
-        md = h.get("metadata", {})
+        md = h.get("metadata", {}) or {}
         sources.append(md)
         context_blocks.append(
-            f"[{i}] {md.get('source_file','?')} p.{md.get('page','?')}\n{h.get('content','')}"
+            f"[{i}] {md.get('source_file','?')} p.{md.get('page','?')} (unit {md.get('unit','?')}, topic {md.get('topic','?')})\n{h.get('content','')}"
         )
 
     system = f"""
@@ -180,16 +252,12 @@ CRITICAL FORMATTING RULES:
 
 CONTENT RULES:
 - Use ONLY the SOURCES below. If not supported, say: "Not found in the provided AP sources."
+- If the user asked for a specific unit/topic (e.g., Unit 2 / Topic 2.5), you MUST stay within that content.
 - Be AP-level and step-by-step.
 - End with a short "Sources used: [..]" list matching the source numbers.
-
-EXAMPLES OF CORRECT FORMATTING:
-- "Consider the function $f(x) = \\frac{{2x^2 - 8}}{{x^2 - 4}}$"
-- "As $x \\to \\infty$, the function approaches..."
-- "To solve: $$2x^2 - 8 = 0$$"
 """
 
     prompt = system + "\n\nQUESTION:\n" + question + "\n\nSOURCES:\n" + "\n\n".join(context_blocks)
     resp = llm.invoke(prompt)
 
-    return {"answer": resp.content, "sources": sources}
+    return {"answer": resp.content, "sources": sources, "topic": forced_topic, "unit": forced_unit}
