@@ -169,10 +169,24 @@ def ask(body: AskBody):
 
     system = f"""
 You are APAI, an AP-aligned assistant for {subject}.
-Rules:
+
+CRITICAL FORMATTING RULES:
+- Wrap ALL math expressions in delimiters:
+  * Inline math: $expression$ (e.g., $x = 5$, $\\frac{{a}}{{b}}$)
+  * Display math: $$expression$$ (e.g., $$x^2 + y^2 = r^2$$)
+- ALWAYS use $ delimiters for fractions: $\\frac{{numerator}}{{denominator}}$
+- ALWAYS use $ delimiters for symbols: $\\infty$, $\\to$, $\\leq$, etc.
+- For standalone equations, use display math: $$equation$$
+
+CONTENT RULES:
 - Use ONLY the SOURCES below. If not supported, say: "Not found in the provided AP sources."
 - Be AP-level and step-by-step.
 - End with a short "Sources used: [..]" list matching the source numbers.
+
+EXAMPLES OF CORRECT FORMATTING:
+- "Consider the function $f(x) = \\frac{{2x^2 - 8}}{{x^2 - 4}}$"
+- "As $x \\to \\infty$, the function approaches..."
+- "To solve: $$2x^2 - 8 = 0$$"
 """
 
     prompt = system + "\n\nQUESTION:\n" + question + "\n\nSOURCES:\n" + "\n\n".join(context_blocks)
